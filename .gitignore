@@ -1,0 +1,23 @@
+# Local secrets, API keys & runtime memory (NEVER commit!)
+config.json
+memory.json
+backups/
+cache/
+*.lock
+
+# Python bytecode & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Raw generation intermediates & heavy video outputs
+raw/
+raw_v2/
+raw_walk/
+video_build/*.mp3
+video_build/*.wav
+video_build/*.mp4
+video_build/concat.txt
+video_build/preview_*.png
