@@ -28,13 +28,18 @@ from PySide6.QtWidgets import (
 )
 
 from features import (
-    acquire_single_instance, VOICE_PRESETS, speak_sweet, stop_voice, prewarm_tts_lines,
+    acquire_single_instance, VOICE_PRESETS, speak_sweet, stop_voice, is_tts_playing, prewarm_tts_lines,
     get_system_stats, PERSONAS, BUBBLE_THEMES, FOODS, FORTUNES, DAILY_QUOTES,
     ToolboxDialog, open_folder
 )
+from voice_input import (
+    WinMMRecorder, check_mic_permission, open_mic_privacy_settings, offline_windows_stt
+)
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-ASSETS_DIR = os.path.join(BASE_DIR, "assets")
+IS_FROZEN = getattr(sys, "frozen", False)
+BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.dirname(sys.executable) if IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
+ASSETS_DIR = os.path.join(BUNDLE_DIR, "assets")
 CACHE_DIR = os.path.join(BASE_DIR, "cache", "tts")
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 MEMORY_PATH = os.path.join(BASE_DIR, "memory.json")
@@ -258,14 +263,19 @@ def is_startup_enabled():
 def set_startup_enabled(enable):
     if enable:
         try:
-            py_dir = os.path.dirname(sys.executable)
-            pyw = os.path.join(py_dir, "pythonw.exe")
-            target_exe = pyw if os.path.exists(pyw) else sys.executable
+            if IS_FROZEN:
+                target_exe = sys.executable
+                args_str = ""
+            else:
+                py_dir = os.path.dirname(sys.executable)
+                pyw = os.path.join(py_dir, "pythonw.exe")
+                target_exe = pyw if os.path.exists(pyw) else sys.executable
+                args_str = f'\\"{os.path.join(BASE_DIR, "pet.py")}\\"'
             ps = (
                 "$w = New-Object -ComObject WScript.Shell; "
                 f"$l = $w.CreateShortcut('{STARTUP_LNK}'); "
                 f"$l.TargetPath = '{target_exe}'; "
-                f"$l.Arguments = '\"{os.path.join(BASE_DIR, 'pet.py')}\"'; "
+                f"$l.Arguments = '{args_str}'; "
                 f"$l.WorkingDirectory = '{BASE_DIR}'; "
                 "$l.Description = 'Gemini 娘桌面宠物（开机自启）'; "
                 "$l.Save()"
@@ -450,6 +460,75 @@ def call_llm(user_msg, config, memory, image_b64=None, use_history=True):
     return "happy", "嗯嗯在听呢！", []
 
 
+def call_llm_voice(wav_bytes, config, memory):
+    """
+    Process user microphone WAV audio!
+    - Tier 1 (Gemini API): Direct native audio/wav multimodal transcription + character reply + [ACT:...] in 1 shot!
+    - Tier 2 (Offline / OpenAI-compat): Windows offline STT -> standard text pipeline.
+    Returns (transcript, mood, reply, actions).
+    """
+    import re
+    provider = config.get("provider", "offline")
+    api_key = config.get("api_key", "").strip()
+
+    if provider == "gemini" and api_key:
+        model = config.get("model", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        sys_prompt = (config.get("system_prompt") or PERSONAS["sweet_gf"][1]) + ACTION_INSTRUCTION
+        history = memory.get("history", [])[-8:]
+        contents = []
+        for h in history:
+            role = "user" if h["role"] == "user" else "model"
+            contents.append({"role": role, "parts": [{"text": h["content"]}]})
+        voice_prompt = (
+            "请仔细听这段用户的麦克风语音。"
+            "第一行严格按格式输出你听到的用户原话：[ASR:用户原话]（如果全是杂音或没听清，输出 [ASR:]）；"
+            "第二行开始用你的桌宠人设自然简短回应（最开头带 [happy] 等唯一情绪标签；若用户在指挥你做动作，末尾附上对应 [ACT:...] 指令标签）。"
+        )
+        wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+        contents.append({
+            "role": "user",
+            "parts": [
+                {"text": voice_prompt},
+                {"inline_data": {"mime_type": "audio/wav", "data": wav_b64}},
+            ],
+        })
+        try:
+            resp = requests.post(
+                url,
+                json={
+                    "system_instruction": {"parts": [{"text": sys_prompt}]},
+                    "contents": contents,
+                    "generationConfig": {"temperature": 0.75, "maxOutputTokens": 280},
+                },
+                timeout=35,
+            )
+            resp.raise_for_status()
+            out_parts = resp.json()["candidates"][0]["content"].get("parts", [])
+            raw = "".join(p.get("text", "") for p in out_parts if not p.get("thought")).strip()
+            asr_m = re.search(r"\[ASR:(.*?)\]", raw, re.S)
+            transcript = asr_m.group(1).strip() if asr_m else ""
+            rest = re.sub(r"\[ASR:.*?\]", "", raw, flags=re.S).strip()
+            mood, clean_reply, actions = parse_emotion_and_actions(rest)
+            return transcript, mood, clean_reply, actions
+        except Exception as e:
+            return "", "thinking", f"喵呜，语音信号抖了一下（{str(e)[:38]}），再说一遍好不好？", []
+
+    # Fallback: Offline Windows System.Speech STT
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    tmp_wav = os.path.join(CACHE_DIR, "_last_mic.wav")
+    with open(tmp_wav, "wb") as wf:
+        wf.write(wav_bytes)
+    transcript = offline_windows_stt(tmp_wav)
+    if not transcript:
+        return "", "thinking", "没听清刚才那句话喵～可以在百宝箱开启 Gemini API 获得超准原生语音识别哦！", []
+    cmd = parse_instant_command(transcript)
+    if cmd is not None:
+        return transcript, cmd[1], cmd[2], [cmd[0]]
+    mood, reply, actions = call_llm(transcript, config, memory)
+    return transcript, mood, reply, actions
+
+
 # ---------- Global Windows Hotkeys ----------
 WM_HOTKEY = 0x0312
 MOD_ALT = 0x0001
@@ -477,6 +556,9 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
 
 class ReplyBridge(QObject):
     reply_ready = Signal(str, str, list, bool)
+    voice_reply_ready = Signal(str, str, str, list)  # transcript, mood, reply, actions
+    mic_level_sig = Signal(float, str)
+    mic_utterance_sig = Signal(bytes)
 
 
 class BubbleWidget(QWidget):
@@ -550,7 +632,7 @@ class ChatDialog(QWidget):
         self.pet = pet
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.resize(335, 425)
+        self.resize(355, 465)
         self._drag_pos = None
 
         root = QFrame(self)
@@ -559,11 +641,11 @@ class ChatDialog(QWidget):
             #root {
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
                     stop:0 rgba(18, 22, 48, 246), stop:1 rgba(44, 24, 76, 246));
-                border: 1.5px solid rgba(167, 139, 250, 0.8);
+                border: 1.5px solid rgba(167, 139, 250, 0.82);
                 border-radius: 16px;
             }
             QTextEdit {
-                background: rgba(15, 20, 40, 175); color: #E2E8F0;
+                background: rgba(15, 20, 40, 178); color: #E2E8F0;
                 border: 1px solid rgba(96, 165, 250, 0.35); border-radius: 10px;
                 padding: 6px; font-family: "Microsoft YaHei UI"; font-size: 9.5pt;
             }
@@ -574,7 +656,16 @@ class ChatDialog(QWidget):
             }
             QPushButton#sendBtn {
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3B82F6, stop:1 #A855F7);
-                color: white; border: none; border-radius: 10px; padding: 7px 14px; font-weight: bold;
+                color: white; border: none; border-radius: 10px; padding: 7px 12px; font-weight: bold;
+            }
+            QPushButton#micBtn {
+                background: rgba(56, 189, 248, 0.24); color: #E0F2FE;
+                border: 1px solid rgba(103, 232, 249, 0.65); border-radius: 10px;
+                padding: 7px 10px; font-weight: bold;
+            }
+            QPushButton#micBtn[recording="true"] {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #F43F5E, stop:1 #EC4899);
+                color: white; border: 1px solid #FDA4AF;
             }
             QPushButton#miniBtn {
                 background: rgba(96, 165, 250, 0.22); color: #DBEAFE;
@@ -582,38 +673,94 @@ class ChatDialog(QWidget):
                 padding: 3px 6px; font-size: 8pt;
             }
             QPushButton#miniBtn:hover { background: rgba(139, 92, 246, 0.45); }
+            QPushButton#miniBtn[active="true"] {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #EC4899, stop:1 #8B5CF6);
+                color: white; border: 1px solid #F9A8D4; font-weight: bold;
+            }
+            QPushButton#permBtn {
+                background: rgba(244, 63, 94, 0.28); color: #FECDD3;
+                border: 1px solid #FB7185; border-radius: 8px; padding: 4px 8px; font-size: 8pt;
+            }
             QPushButton#closeBtn { background: transparent; color: #CBD5E1; border: none; font-size: 12pt; }
         """)
         outer = QVBoxLayout(self); outer.setContentsMargins(0, 0, 0, 0); outer.addWidget(root)
-        lay = QVBoxLayout(root); lay.setContentsMargins(12, 10, 12, 12); lay.setSpacing(7)
+        lay = QVBoxLayout(root); lay.setContentsMargins(12, 10, 12, 12); lay.setSpacing(6)
 
         hdr = QHBoxLayout()
         t = QLabel("✦ Gemini 娘"); t.setFont(QFont("Microsoft YaHei UI", 10, QFont.Bold)); t.setStyleSheet("color: #E9D5FF;")
         self.status_lbl = QLabel(""); self.status_lbl.setFont(QFont("Microsoft YaHei UI", 8)); self.status_lbl.setStyleSheet("color: #67E8F9;")
-        cb = QPushButton("×"); cb.setObjectName("closeBtn"); cb.clicked.connect(self.hide)
+        cb = QPushButton("×"); cb.setObjectName("closeBtn"); cb.clicked.connect(self._on_close)
         hdr.addWidget(t); hdr.addWidget(self.status_lbl); hdr.addStretch(); hdr.addWidget(cb)
         lay.addLayout(hdr)
 
         qrow = QHBoxLayout()
+        self.vad_btn = QPushButton("📞 语音连麦")
+        self.vad_btn.setObjectName("miniBtn")
+        self.vad_btn.clicked.connect(self.pet.toggle_vad_voice_mode)
+        qrow.addWidget(self.vad_btn)
         for label, fn in [
             ("👀 看屏", self.pet.peek_screen),
             ("🧰 百宝箱", lambda: self.pet.open_toolbox(0)),
             ("🎲 抽签", self.pet.draw_fortune),
-            ("🐟 投喂", lambda: self.pet.feed("fish")),
             ("↩ 回角", self.pet.start_corner_retreat),
         ]:
             b = QPushButton(label); b.setObjectName("miniBtn"); b.clicked.connect(fn); qrow.addWidget(b)
         lay.addLayout(qrow)
 
+        # Live Voice Status & Microphone Permission Guide Bar
+        self.voice_bar = QFrame()
+        self.voice_bar.setStyleSheet("background: rgba(30, 27, 68, 210); border: 1px solid rgba(103, 232, 249, 0.45); border-radius: 8px;")
+        vb_lay = QHBoxLayout(self.voice_bar)
+        vb_lay.setContentsMargins(8, 4, 8, 4)
+        self.voice_lbl = QLabel("🎙 语音就绪")
+        self.voice_lbl.setFont(QFont("Microsoft YaHei UI", 8))
+        self.voice_lbl.setStyleSheet("color: #A5F3FC; border: none; background: transparent;")
+        self.perm_btn = QPushButton("⚙ 开启麦克风权限")
+        self.perm_btn.setObjectName("permBtn")
+        self.perm_btn.clicked.connect(open_mic_privacy_settings)
+        self.perm_btn.hide()
+        vb_lay.addWidget(self.voice_lbl)
+        vb_lay.addStretch()
+        vb_lay.addWidget(self.perm_btn)
+        self.voice_bar.hide()
+        lay.addWidget(self.voice_bar)
+
         self.chat_view = QTextEdit(); self.chat_view.setReadOnly(True)
         lay.addWidget(self.chat_view)
 
         row = QHBoxLayout()
-        self.input_box = QLineEdit(); self.input_box.setPlaceholderText("Ctrl+Alt+G 唤醒 | Ctrl+Alt+H 隐身")
+        self.mic_btn = QPushButton("🎤 说话")
+        self.mic_btn.setObjectName("micBtn")
+        self.mic_btn.setToolTip("点击开始说话，再点一次立即发送语音")
+        self.mic_btn.clicked.connect(self.pet.toggle_manual_mic)
+
+        self.input_box = QLineEdit(); self.input_box.setPlaceholderText("打字，或点左侧🎤直接语音聊…")
         self.input_box.returnPressed.connect(self._on_send)
         sb = QPushButton("发送"); sb.setObjectName("sendBtn"); sb.clicked.connect(self._on_send)
-        row.addWidget(self.input_box); row.addWidget(sb)
+        row.addWidget(self.mic_btn); row.addWidget(self.input_box); row.addWidget(sb)
         lay.addLayout(row)
+
+    def _on_close(self):
+        self.pet.stop_all_voice_input()
+        self.hide()
+
+    def set_mic_ui(self, recording_manual=False, vad_on=False, hint="", level=0.0, show_perm=False):
+        self.mic_btn.setProperty("recording", "true" if recording_manual else "false")
+        self.mic_btn.setText("⏹ 发送" if recording_manual else "🎤 说话")
+        self.mic_btn.style().unpolish(self.mic_btn); self.mic_btn.style().polish(self.mic_btn)
+
+        self.vad_btn.setProperty("active", "true" if vad_on else "false")
+        self.vad_btn.setText("📞 连麦中" if vad_on else "📞 语音连麦")
+        self.vad_btn.style().unpolish(self.vad_btn); self.vad_btn.style().polish(self.vad_btn)
+
+        if recording_manual or vad_on or show_perm or hint:
+            bars_n = min(6, int(round(level * 10)))
+            meter = "▮" * bars_n + "▯" * (6 - bars_n) if (recording_manual or vad_on) else ""
+            self.voice_lbl.setText(f"🎙 {hint}  {meter}".strip())
+            self.perm_btn.setVisible(show_perm)
+            self.voice_bar.show()
+        else:
+            self.voice_bar.hide()
 
     def refresh_status(self, provider, affection):
         lv, title = get_level(affection)
@@ -711,6 +858,16 @@ class GeminiPet(QWidget):
 
         self.bridge = ReplyBridge()
         self.bridge.reply_ready.connect(self._on_llm_reply)
+        self.bridge.voice_reply_ready.connect(self._on_voice_reply)
+        self.bridge.mic_level_sig.connect(self._on_mic_level)
+        self.bridge.mic_utterance_sig.connect(self._on_mic_utterance)
+
+        self.recorder = WinMMRecorder(
+            on_level=lambda lvl, hint: self.bridge.mic_level_sig.emit(lvl, hint),
+            on_utterance=lambda wav: self.bridge.mic_utterance_sig.emit(wav),
+            is_tts_busy=is_tts_playing,
+        )
+        self._voice_processing = False
 
         self.bubble = BubbleWidget(lambda: self.config.get("bubble_theme", "galaxy"))
         self.chat = ChatDialog(self)
@@ -843,6 +1000,7 @@ class GeminiPet(QWidget):
     def toggle_boss_hide(self):
         if self.isVisible():
             self.hidden_by_boss = True
+            self.stop_all_voice_input()
             self.bubble.hide()
             self.chat.hide()
             self.hide()
@@ -1704,7 +1862,108 @@ class GeminiPet(QWidget):
         for p in (CONFIG_PATH, MEMORY_PATH):
             if os.path.exists(p):
                 shutil.copy2(p, os.path.join(BACKUP_DIR, f"{ts}_{os.path.basename(p)}"))
-        self.say("配置与养成记忆已备份到 E:\\Projects\\gemini-pet\\backups！", 4500, interactive=True)
+        self.say(f"配置与养成记忆已备份到 {BACKUP_DIR}！", 4500, interactive=True)
+
+    # ---------- Microphone Voice Input & Hands-Free Continuous Call Mode ----------
+    def stop_all_voice_input(self):
+        self.recorder.stop(emit_manual=False)
+        self.chat.set_mic_ui(False, False, "")
+
+    def toggle_manual_mic(self):
+        self.last_interact = time.time()
+        # If currently recording manual -> stop & send!
+        if self.recorder.is_running and self.recorder.mode == "manual":
+            wav = self.recorder.stop_manual_and_get_wav()
+            self.chat.set_mic_ui(False, False, "")
+            if not wav:
+                self.chat.set_mic_ui(False, False, "说话时间太短啦，点🎤多说半秒哦～")
+                return
+            self._dispatch_voice_wav(wav)
+            return
+
+        # Otherwise stop TTS / VAD and start manual recording
+        stop_voice()
+        ok, msg = self.recorder.start_manual()
+        if not ok:
+            self.chat.set_mic_ui(False, False, msg, show_perm=True)
+            self.say(msg, 5000, speak=False, interactive=True)
+            return
+        self.set_mood("thinking", 0)
+        self.chat.set_mic_ui(True, False, "正在聆听… 说完再点【⏹ 发送】", level=0.1)
+
+    def toggle_vad_voice_mode(self):
+        self.last_interact = time.time()
+        if self.recorder.is_running and self.recorder.mode == "vad":
+            self.recorder.stop(emit_manual=False)
+            self.chat.set_mic_ui(False, False, "")
+            self.say("已结束连续语音连麦啦～", 3200, interactive=True)
+            return
+
+        stop_voice()
+        ok, msg = self.recorder.start_vad()
+        if not ok:
+            self.chat.set_mic_ui(False, False, msg, show_perm=True)
+            self.say(msg, 5000, speak=False, interactive=True)
+            return
+        self.chat.set_mic_ui(False, True, "连麦待命：直接开口说话即可")
+        self.say("连续语音连麦开启啦！直接对着麦克风说话就行喵～", 4200, interactive=True)
+
+    def _on_mic_level(self, lvl, hint):
+        is_man = (self.recorder.is_running and self.recorder.mode == "manual")
+        is_vad = (self.recorder.is_running and self.recorder.mode == "vad")
+        if is_man or is_vad:
+            self.chat.set_mic_ui(is_man, is_vad, hint, level=lvl)
+
+    def _on_mic_utterance(self, wav_bytes):
+        is_vad = (self.recorder.is_running and self.recorder.mode == "vad")
+        if not is_vad:
+            self.chat.set_mic_ui(False, False, "")
+        self._dispatch_voice_wav(wav_bytes)
+
+    def _dispatch_voice_wav(self, wav_bytes):
+        if self._voice_processing or not wav_bytes:
+            return
+        self._voice_processing = True
+        self.last_interact = time.time()
+        self.set_mood("thinking", 0)
+        is_vad = (self.recorder.is_running and self.recorder.mode == "vad")
+        self.chat.set_mic_ui(False, is_vad, "正在听辨思考中…")
+        self.say("听到了，让本喵想想哦…", 3800, speak=False, interactive=True)
+
+        def _worker():
+            transcript, mood, reply, actions = call_llm_voice(wav_bytes, self.config, self.memory)
+            self.bridge.voice_reply_ready.emit(transcript, mood, reply, actions)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_voice_reply(self, transcript, mood, reply, actions):
+        self._voice_processing = False
+        is_vad = (self.recorder.is_running and self.recorder.mode == "vad")
+        self.chat.set_mic_ui(False, is_vad, "连麦待命：直接开口说话即可" if is_vad else "")
+
+        if transcript:
+            self.chat.append_msg("🎤 你", transcript, "#38BDF8")
+            self.memory.setdefault("history", []).append({"role": "user", "content": transcript})
+            # Also check local instant command on transcript in case LLM forgot an [ACT:...] tag!
+            local_cmd = parse_instant_command(transcript)
+            if local_cmd and local_cmd[0] not in (actions or []):
+                actions = list(actions or []) + [local_cmd[0]]
+
+        for act in (actions or []):
+            self.execute_action(act)
+
+        if reply:
+            self.memory.setdefault("history", []).append({"role": "assistant", "content": reply})
+            self.memory["history"] = self.memory["history"][-20:]
+            self.add_affection(2)
+            if not actions:
+                cm = {"happy": "reach_hug", "shy": "shy_shrink", "angry": "stomp", "sleepy": "sway_coy"}.get(mood)
+                if cm:
+                    self.play_choreo(cm)
+                else:
+                    self.set_mood(mood, 6000)
+            self.chat.append_msg("Gemini 娘", reply, "#E9D5FF")
+            self.say(reply, 6800, interactive=True)
 
     def open_toolbox(self, tab=0):
         ToolboxDialog(self, initial_tab=tab).exec()
@@ -1789,6 +2048,7 @@ class GeminiPet(QWidget):
             QMenu::separator { height: 1px; background: rgba(167, 139, 250, 0.3); margin: 4px 8px; }
         """)
         menu.addAction("💬 星光对话  (Ctrl+Alt+G)", self._open_chat)
+        menu.addAction("📞 开启语音连麦对话", lambda: (self._open_chat(), self.toggle_vad_voice_mode() if not (self.recorder.is_running and self.recorder.mode == "vad") else None))
         menu.addAction("👀 看屏吐槽  (Ctrl+Alt+S)", self.peek_screen)
         menu.addAction("🧰 星光百宝箱（66项功能中心）", lambda: self.open_toolbox(0))
         menu.addSeparator()
@@ -1904,6 +2164,7 @@ class GeminiPet(QWidget):
             self._open_chat()
 
     def _quit(self):
+        self.stop_all_voice_input()
         stop_voice()
         if os.name == "nt":
             for hk in (HK_SUMMON, HK_PEEK, HK_HIDE, HK_MUTE):

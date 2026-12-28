@@ -49,8 +49,9 @@ def acquire_single_instance(name="Local\\GeminiPet_SingleInstance_v4"):
         if h:
             _mutex_handle = h
         try:
-            import msvcrt
-            lock_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+            import msvcrt, sys
+            app_root = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+            lock_dir = os.path.join(app_root, "cache")
             os.makedirs(lock_dir, exist_ok=True)
             lf = open(os.path.join(lock_dir, "pet.lock"), "a+b")
             lf.seek(0)
@@ -80,10 +81,26 @@ _tts_seq = 0
 _last_spoken_text = ""
 _last_spoken_ts = 0.0
 _active_alias = ""
+_tts_synth_busy = False
+
+
+def is_tts_playing():
+    """Return True if TTS is currently synthesizing OR actively playing audio via WinMM."""
+    if _tts_synth_busy:
+        return True
+    if os.name != "nt" or not _active_alias:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(64)
+        ctypes.windll.winmm.mciSendStringW(f"status {_active_alias} mode", buf, 64, None)
+        return buf.value.strip().lower().startswith("play")
+    except Exception:
+        return False
 
 
 def stop_voice():
-    global _active_alias
+    global _active_alias, _tts_synth_busy
+    _tts_synth_busy = False
     if os.name != "nt":
         return
     try:
@@ -205,16 +222,19 @@ def speak_sweet(text, config, cache_dir, is_interactive=False):
     stop_voice()
 
     def _worker():
+        global _tts_synth_busy
+        _tts_synth_busy = True
         try:
             async def _gen():
                 comm = edge_tts.Communicate(clean, voice=voice, rate=rate, pitch=pitch)
                 await comm.save(mp3_path)
             asyncio.run(_gen())
+            _tts_synth_busy = False
             # Drop stale audio if superseded OR took longer than 4.0s (no weird delayed blurt!)
             if my_seq == _tts_seq and (time.time() - t_req) < 4.0:
                 _mci_play_mp3(mp3_path, my_seq)
         except Exception:
-            pass
+            _tts_synth_busy = False
 
     threading.Thread(target=_worker, daemon=True).start()
 

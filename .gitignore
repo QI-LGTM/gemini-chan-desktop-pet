@@ -5,12 +5,15 @@ backups/
 cache/
 *.lock
 
-# Python bytecode & virtualenvs
+# Python bytecode, virtualenvs & PyInstaller build directories
 __pycache__/
 *.py[cod]
 .venv/
 venv/
 .env
+build/
+dist/
+*.spec
 
 # Raw generation intermediates & heavy video outputs
 raw/
